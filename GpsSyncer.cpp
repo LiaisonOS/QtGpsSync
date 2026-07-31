@@ -208,7 +208,11 @@ void GpsSyncer::run()
         m_serial = nullptr;
         releaseRfcomm();
         emit status("ERROR: Timeout waiting for second boundary");
-        emit finished(false, RmcFix{}, 0);
+        // Even though the clock-set failed, we DID get a valid GPS fix in
+        // Phase 1 — return it so MainWindow can still push the grid to
+        // Dashboard. Decouples grid-save from clock-set (a big wall/GPS
+        // delta can stall Phase 2 but doesn't invalidate the fix).
+        emit finished(false, first, 0);
         return;
     }
 

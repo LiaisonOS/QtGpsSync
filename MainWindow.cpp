@@ -285,18 +285,31 @@ void MainWindow::onSyncFinished(bool success, const RmcFix &fix, long)
     m_thread = nullptr;
     m_syncer = nullptr;
 
-    if (success) {
-        m_statusLabel->setText("Sync complete");
-        m_clockLabel->setStyleSheet("color: #4ade80;");
+    // Grid save runs independently of clock-set. The GPS Sync flow has two
+    // distinct results — we did/didn't set the clock, AND we did/didn't
+    // fix the position. Historically we only pushed the grid on full
+    // success, which meant a clock-set failure (large wall/GPS delta ⇒
+    // Phase 2 timeout) silently dropped the grid too. If GpsSyncer got
+    // any valid fix at all, tell Dashboard so at least the grid updates.
+    if (fix.valid) {
         QString grid = NmeaParser::toGrid(fix.lat, fix.lon);
         m_fixLabel->setText(QString("Lat: %1  Lon: %2  Grid: %3")
             .arg(fix.lat, 0, 'f', 5).arg(fix.lon, 0, 'f', 5).arg(grid));
-        log(QString("✓ Sync complete — Grid: %1").arg(grid), "#4ade80");
         notifyDashboard(fix, grid);
+        if (success) {
+            m_statusLabel->setText("Sync complete");
+            m_clockLabel->setStyleSheet("color: #4ade80;");
+            log(QString("✓ Sync complete — Grid: %1").arg(grid), "#4ade80");
+        } else {
+            m_statusLabel->setText("Clock sync failed — grid updated");
+            m_clockLabel->setStyleSheet("color: #fbbf24;");
+            log(QString("⚠ Clock not set, but Grid pushed to Dashboard: %1")
+                    .arg(grid), "#fbbf24");
+        }
     } else {
         m_statusLabel->setText("Sync failed");
         m_clockLabel->setStyleSheet("color: #f87171;");
-        log("✗ Sync failed", "#f87171");
+        log("✗ Sync failed — no valid GPS fix", "#f87171");
     }
 }
 
