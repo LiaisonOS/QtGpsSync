@@ -35,4 +35,14 @@ private:
     bool    rfcommConnected();
     void    cleanup();
     void    notify(const QString &msg);
+    // GPS Mode position reporting: the fix goes to QtDashboard (which owns
+    // user.json and writes BOTH copies), same channel the one-shot Sync uses.
+    void    sendPosition(double lat, double lon);
+    void    reportTimeLock();             // is the clock following the GPS?
+    bool    reconnect();                  // re-establish the link after a drop
+    int     m_channel = -1;               // SDP channel of the GPS service
+    bool    m_posSent   = false;
+    double  m_sentLat   = 0.0;
+    double  m_sentLon   = 0.0;
+    qint64  m_sentAtMs  = 0;
 };

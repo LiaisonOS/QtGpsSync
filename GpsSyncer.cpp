@@ -50,7 +50,7 @@ int GpsSyncer::sdpFindChannel()
 bool GpsSyncer::bindRfcomm(int channel)
 {
     QProcess proc;
-    proc.start("sudo", {"rfcomm", "bind", "0", m_mac, QString::number(channel)});
+    proc.start("sudo", {"rfcomm", "bind", "1", m_mac, QString::number(channel)});
     proc.waitForFinished(5000);
     return proc.exitCode() == 0;
 }
@@ -58,7 +58,7 @@ bool GpsSyncer::bindRfcomm(int channel)
 void GpsSyncer::releaseRfcomm()
 {
     QProcess proc;
-    proc.start("sudo", {"rfcomm", "release", "0"});
+    proc.start("sudo", {"rfcomm", "release", "1"});
     proc.waitForFinished(3000);
 }
 
@@ -99,7 +99,7 @@ void GpsSyncer::run()
     }
 
     // ---- Step 2: bind rfcomm0 ----
-    emit status(QString("Binding rfcomm0 to %1 channel %2...").arg(m_mac).arg(channel));
+    emit status(QString("Binding rfcomm1 to %1 channel %2...").arg(m_mac).arg(channel));
     releaseRfcomm();   // release any stale binding first
     if (!bindRfcomm(channel) || m_abort) {
         emit status("ERROR: rfcomm bind failed");
@@ -110,7 +110,7 @@ void GpsSyncer::run()
     // ---- Step 3: open serial port ----
     QSerialPort serial;
     m_serial = &serial;
-    serial.setPortName("/dev/rfcomm0");
+    serial.setPortName("/dev/rfcomm1");
     serial.setBaudRate(QSerialPort::Baud9600);
     serial.setDataBits(QSerialPort::Data8);
     serial.setParity(QSerialPort::NoParity);
@@ -118,7 +118,7 @@ void GpsSyncer::run()
     serial.setFlowControl(QSerialPort::NoFlowControl);
 
     if (!serial.open(QIODevice::ReadOnly)) {
-        emit status(QString("ERROR: Cannot open rfcomm0 — %1").arg(serial.errorString()));
+        emit status(QString("ERROR: Cannot open rfcomm1 — %1").arg(serial.errorString()));
         m_serial = nullptr;
         releaseRfcomm();
         emit finished(false, RmcFix{}, 0);
