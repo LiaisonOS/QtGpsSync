@@ -1,3 +1,4 @@
+#include "Theme.h"
 #include "MainWindow.h"
 #include <QVBoxLayout>
 #include <sys/socket.h>
@@ -89,10 +90,10 @@ void MainWindow::setupUi()
     m_abortBtn    = new QPushButton("Abort", this);
     m_abortBtn->setEnabled(false);
     m_syncBtn->setStyleSheet(
-        "QPushButton { background-color: #FFA500; color: #1a1a1a; font-weight: bold; }"
+        "QPushButton { background-color: " + gpsTheme::accent() + "; color: #1a1a1a; font-weight: bold; }"
         "QPushButton:disabled { background-color: #555; color: #888; font-weight: bold; }");
     m_gpsModeBtn->setStyleSheet(
-        "QPushButton { background-color: #60a5fa; color: #1a1a1a; font-weight: bold; }"
+        "QPushButton { background-color: " + gpsTheme::accent() + "; color: #1a1a1a; font-weight: bold; }"
         "QPushButton:disabled { background-color: #555; color: #888; font-weight: bold; }");
     m_abortBtn->setStyleSheet(
         "QPushButton { background-color: #f87171; color: #1a1a1a; }"
@@ -109,7 +110,7 @@ void MainWindow::setupUi()
     m_statusLabel = new QLabel("Ready — select a paired Bluetooth GPS device", this);
     m_statusLabel->setStyleSheet("color: #9e9e9e; font-size: 11px;");
     m_fixLabel = new QLabel("", this);
-    m_fixLabel->setStyleSheet("color: #60a5fa; font-size: 11px;");
+    m_fixLabel->setStyleSheet("color: " + gpsTheme::accent() + "; font-size: 11px;");
     root->addWidget(m_statusLabel);
     root->addWidget(m_fixLabel);
 
@@ -169,7 +170,7 @@ void MainWindow::setRunning(bool running)
     m_abortBtn->setEnabled(running);
     m_deviceCombo->setEnabled(!running);
     m_refreshBtn->setEnabled(!running);
-    m_clockLabel->setStyleSheet(running ? "color: #FFA500;" : "color: #4ade80;");
+    m_clockLabel->setStyleSheet(running ? "color: " + gpsTheme::accent() + ";" : "color: #4ade80;");
 }
 
 void MainWindow::setGpsMode(bool active)
@@ -190,7 +191,7 @@ void MainWindow::setGpsMode(bool active)
     } else {
         m_gpsModeBtn->setText("GPS Mode");
         m_gpsModeBtn->setStyleSheet(
-            "QPushButton { background-color: #60a5fa; color: #1a1a1a; font-weight: bold; }"
+            "QPushButton { background-color: " + gpsTheme::accent() + "; color: #1a1a1a; font-weight: bold; }"
             "QPushButton:disabled { background-color: #555; color: #888; font-weight: bold; }");
         disconnect(m_gpsModeBtn, &QPushButton::clicked, this, &MainWindow::onStopGpsMode);
         connect(m_gpsModeBtn,    &QPushButton::clicked, this, &MainWindow::onStartGpsMode);

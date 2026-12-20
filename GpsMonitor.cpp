@@ -13,7 +13,7 @@
 
 #define RFCOMM_DEV  "/dev/rfcomm1"
 #define ET_GPS_LINK "/dev/et-gps"
-#define GPSD_WRAPPER "/opt/emcomm-tools/sbin/wrapper-gpsd.sh"
+#define GPSD_WRAPPER "/opt/liaisonos/sbin/wrapper-gpsd.sh"
 
 GpsMonitor::GpsMonitor(const QString &mac, QObject *parent)
     : QObject(parent), m_mac(mac)

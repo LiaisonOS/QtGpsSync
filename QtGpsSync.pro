@@ -13,12 +13,13 @@ SOURCES += \
     GpsSyncer.cpp \
     GpsMonitor.cpp
 
-HEADERS += \
+HEADERS += Theme.h \
+ \
     MainWindow.h \
     NmeaParser.h \
     GpsSyncer.h \
     GpsMonitor.h
 
 # Install
-target.path = /opt/emcomm-tools/bin/QtGpsSync
+target.path = /opt/liaisonos/bin/QtGpsSync
 INSTALLS += target
