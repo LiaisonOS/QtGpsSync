@@ -41,6 +41,12 @@ private:
     void    reportTimeLock();             // is the clock following the GPS?
     bool    reconnect();                  // re-establish the link after a drop
     int     m_channel = -1;               // SDP channel of the GPS service
+    // USB GPS source: the source string is "usb:<device>" instead of a MAC.
+    bool    isUsb() const { return m_mac.startsWith("usb:"); }
+    QString usbDev() const { return m_mac.mid(4); }
+    void    startUsb();                   // GPS Mode on a USB GPS
+    void    checkFix();                   // one fix + time report (both sources)
+    bool    m_madeLink  = false;          // we created /dev/et-gps ourselves
     bool    m_posSent   = false;
     double  m_sentLat   = 0.0;
     double  m_sentLon   = 0.0;

@@ -5,6 +5,8 @@
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QThread>
+#include <QFile>
+#include <QFileInfo>
 #include <QMap>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -13,7 +15,7 @@
 
 #define RFCOMM_DEV  "/dev/rfcomm1"
 #define ET_GPS_LINK "/dev/et-gps"
-#define GPSD_WRAPPER "/opt/liaisonos/sbin/wrapper-gpsd.sh"
+#define SYSTEMCTL   "/usr/bin/systemctl"
 
 GpsMonitor::GpsMonitor(const QString &mac, QObject *parent)
     : QObject(parent), m_mac(mac)
@@ -76,14 +78,23 @@ void GpsMonitor::removeSymlink()
     QProcess::execute("sudo", {"rm", "-f", ET_GPS_LINK});
 }
 
+// The GPS service (gpsd) is started and stopped HERE, by the operator's own
+// Start/Stop - no script, no automatic start when something is plugged in.
 void GpsMonitor::startGpsd()
 {
-    QProcess::startDetached(GPSD_WRAPPER, {"start"});
+    if (isUsb()) {
+        // The USB device is already there: start the service on it now.
+        QProcess::startDetached(SYSTEMCTL, {"restart", "gpsd"});
+        return;
+    }
+    // Bluetooth: same timing as before (5 s for the link, then the service),
+    // without blocking this thread.
+    QProcess::startDetached("/bin/sh", {"-c", "sleep 5; exec " SYSTEMCTL " restart gpsd"});
 }
 
 void GpsMonitor::stopGpsd()
 {
-    QProcess::execute(GPSD_WRAPPER, {"stop"});
+    QProcess::execute(SYSTEMCTL, {"stop", "gpsd.socket", "gpsd.service"});
 }
 
 bool GpsMonitor::rfcommConnected()
@@ -97,6 +108,8 @@ bool GpsMonitor::rfcommConnected()
 void GpsMonitor::start()
 {
     m_stop = false;
+
+    if (isUsb()) { startUsb(); return; }
 
     // SDP lookup
     emit status("Looking up SDP channel...");
@@ -167,43 +180,115 @@ void GpsMonitor::start()
         }
 
         if (pulseCounter >= 15) {
-            // Check if gpsd has a fresh fix via gpspipe
-            QProcess gp;
-            gp.start("gpspipe", {"-w", "-n", "10"});
-            bool hasFix = false;
-            bool havePos = false;
-            double fixLat = 0.0, fixLon = 0.0;
-            if (gp.waitForFinished(9000)) {
-                QString out = gp.readAllStandardOutput();
-                for (const QString &line : out.split('\n')) {
-                    if (line.contains("\"class\":\"TPV\"") && line.contains("\"time\"")) {
-                        hasFix = true;
-                        // Keep the LAST 2D/3D position in this batch (freshest).
-                        const QJsonObject tpv = QJsonDocument::fromJson(line.toUtf8()).object();
-                        if (tpv.value("mode").toInt() >= 2
-                            && tpv.contains("lat") && tpv.contains("lon")) {
-                            fixLat = tpv.value("lat").toDouble();
-                            fixLon = tpv.value("lon").toDouble();
-                            havePos = true;
-                        }
-                    }
-                }
-            }
-            if (hasFix) {
-                notify("gps:running");
-                emit status("GPS: fix active");
-                if (havePos) sendPosition(fixLat, fixLon);
-                reportTimeLock();
-            } else {
-                notify("gps:warn");
-                emit status("GPS: no fix — signal lost");
-            }
+            checkFix();
             pulseCounter = 0;
         }
     }
 
     notify("gps:stop");
     cleanup();
+}
+
+// One look at the GPS service: is there a fix? Send the position, report the
+// time lock. Used by both sources (Bluetooth and USB).
+void GpsMonitor::checkFix()
+{
+    // Check if gpsd has a fresh fix via gpspipe
+    QProcess gp;
+    gp.start("gpspipe", {"-w", "-n", "10"});
+    bool hasFix = false;
+    bool havePos = false;
+    double fixLat = 0.0, fixLon = 0.0;
+    if (gp.waitForFinished(9000)) {
+        QString out = gp.readAllStandardOutput();
+        for (const QString &line : out.split('\n')) {
+            if (line.contains("\"class\":\"TPV\"") && line.contains("\"time\"")) {
+                hasFix = true;
+                // Keep the LAST 2D/3D position in this batch (freshest).
+                const QJsonObject tpv = QJsonDocument::fromJson(line.toUtf8()).object();
+                if (tpv.value("mode").toInt() >= 2
+                    && tpv.contains("lat") && tpv.contains("lon")) {
+                    fixLat = tpv.value("lat").toDouble();
+                    fixLon = tpv.value("lon").toDouble();
+                    havePos = true;
+                }
+            }
+        }
+    }
+    if (hasFix) {
+        notify("gps:running");
+        emit status("GPS: fix active");
+        if (havePos) sendPosition(fixLat, fixLon);
+        reportTimeLock();
+    } else {
+        notify("gps:warn");
+        emit status("GPS: no fix — signal lost");
+    }
+}
+
+// GPS Mode on a USB GPS. The operator picked the device and pressed GPS Mode:
+// point /dev/et-gps at it, start the GPS service, follow the fix. It ends when
+// the operator presses Stop, or when the GPS is unplugged.
+void GpsMonitor::startUsb()
+{
+    const QString dev = usbDev();
+    if (!QFile::exists(dev)) {
+        emit status("ERROR: the USB GPS is not plugged in (" + dev + ")");
+        emit finished();
+        return;
+    }
+    const QString real = QFileInfo(dev).canonicalFilePath();
+    emit status("USB GPS: " + real);
+
+    // /dev/et-gps is what the GPS service reads. Leave it alone if it already
+    // points at this device; otherwise make it, and remove it again at the end.
+    m_madeLink = false;
+    if (QFileInfo(ET_GPS_LINK).canonicalFilePath() != real) {
+        emit status("Creating /dev/et-gps symlink...");
+        QProcess::execute("sudo", {"ln", "-sf", real, ET_GPS_LINK});
+        m_madeLink = true;
+    }
+    if (QFileInfo(ET_GPS_LINK).canonicalFilePath() != real) {
+        emit status("ERROR: could not point /dev/et-gps at the USB GPS");
+        emit finished();
+        return;
+    }
+    emit status("Starting gpsd...");
+    startGpsd();
+
+    m_running = true;
+    emit status("GPS mode active — USB GPS " + real);
+    QProcess::execute("sudo", {"/bin/systemctl", "restart", "chrony"});
+    emit status("Time: chrony restarted — following GPS time");
+    notify("gps:start");
+    notify("gps:running");
+    emit connected();
+
+    int pulseCounter = 10;                 // first fix check a few seconds in
+    while (!m_stop) {
+        QThread::sleep(2);
+        pulseCounter += 2;
+        if (!QFile::exists(dev)) {
+            notify("gps:warn");
+            emit status("USB GPS unplugged — GPS mode stops");
+            break;
+        }
+        if (pulseCounter >= 15) {
+            checkFix();
+            pulseCounter = 0;
+        }
+    }
+
+    notify("gps:stop");
+    emit status("Stopping gpsd...");
+    stopGpsd();
+    if (m_madeLink) {
+        emit status("Removing /dev/et-gps symlink...");
+        removeSymlink();
+    }
+    m_running = false;
+    emit disconnected();
+    emit finished();
 }
 
 void GpsMonitor::stop()

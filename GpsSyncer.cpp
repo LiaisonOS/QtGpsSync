@@ -57,6 +57,7 @@ bool GpsSyncer::bindRfcomm(int channel)
 
 void GpsSyncer::releaseRfcomm()
 {
+    if (m_mac.startsWith("usb:")) return;      // USB GPS: no rfcomm to release
     QProcess proc;
     proc.start("sudo", {"rfcomm", "release", "1"});
     proc.waitForFinished(3000);
@@ -89,6 +90,15 @@ bool GpsSyncer::setSystemClock(time_t epoch, long subsecUs)
 
 void GpsSyncer::run()
 {
+    // A USB GPS (source "usb:<device>") is read straight from its own port:
+    // no Bluetooth lookup, no rfcomm.
+    const bool usb = m_mac.startsWith("usb:");
+    const QString usbDev = usb ? m_mac.mid(4) : QString();
+    if (usb) {
+        emit status("USB GPS: " + usbDev);
+        // The port must be ours alone while we read the time from it.
+        QProcess::execute("/usr/bin/systemctl", {"stop", "gpsd.socket", "gpsd.service"});
+    } else {
     // ---- Step 1: SDP lookup ----
     emit status("Looking up SDP channel...");
     int channel = sdpFindChannel();
@@ -106,11 +116,12 @@ void GpsSyncer::run()
         emit finished(false, RmcFix{}, 0);
         return;
     }
+    }
 
     // ---- Step 3: open serial port ----
     QSerialPort serial;
     m_serial = &serial;
-    serial.setPortName("/dev/rfcomm1");
+    serial.setPortName(usb ? usbDev : QString("/dev/rfcomm1"));
     serial.setBaudRate(QSerialPort::Baud9600);
     serial.setDataBits(QSerialPort::Data8);
     serial.setParity(QSerialPort::NoParity);
@@ -118,7 +129,8 @@ void GpsSyncer::run()
     serial.setFlowControl(QSerialPort::NoFlowControl);
 
     if (!serial.open(QIODevice::ReadOnly)) {
-        emit status(QString("ERROR: Cannot open rfcomm1 — %1").arg(serial.errorString()));
+        emit status(QString("ERROR: Cannot open %1 — %2")
+                        .arg(usb ? usbDev : QString("rfcomm1"), serial.errorString()));
         m_serial = nullptr;
         releaseRfcomm();
         emit finished(false, RmcFix{}, 0);

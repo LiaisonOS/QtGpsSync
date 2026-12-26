@@ -13,6 +13,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QDir>
+#include <QFileInfo>
+#include <QRegularExpression>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -77,8 +79,8 @@ void MainWindow::setupUi()
     m_deviceCombo = new QComboBox(this);
     m_refreshBtn  = new QPushButton("↻", this);
     m_refreshBtn->setFixedWidth(36);
-    m_refreshBtn->setToolTip("Refresh paired devices");
-    devRow->addWidget(new QLabel("BT Device:", this));
+    m_refreshBtn->setToolTip("Look again for USB and paired Bluetooth GPS");
+    devRow->addWidget(new QLabel("GPS:", this));
     devRow->addWidget(m_deviceCombo, 1);
     devRow->addWidget(m_refreshBtn);
     root->addLayout(devRow);
@@ -107,7 +109,7 @@ void MainWindow::setupUi()
     root->addLayout(btnRow);
 
     // ---- Status / fix ----
-    m_statusLabel = new QLabel("Ready — select a paired Bluetooth GPS device", this);
+    m_statusLabel = new QLabel("Ready — select a GPS (USB or paired Bluetooth)", this);
     m_statusLabel->setStyleSheet("color: #9e9e9e; font-size: 11px;");
     m_fixLabel = new QLabel("", this);
     m_fixLabel->setStyleSheet("color: " + gpsTheme::accent() + "; font-size: 11px;");
@@ -134,6 +136,30 @@ void MainWindow::setupUi()
 void MainWindow::refreshDevices()
 {
     m_deviceCombo->clear();
+
+    // USB GPS: serial devices whose own USB name says GPS (u-blox dongles and
+    // the like). Only those - a radio's CAT or KISS port is never offered here.
+    QStringList seen;
+    const QRegularExpression gpsName("u-?blox|gps|gnss", QRegularExpression::CaseInsensitiveOption);
+    const QDir byId("/dev/serial/by-id");
+    for (const QString &n : byId.entryList(QDir::System | QDir::Files | QDir::NoDotAndDotDot, QDir::Name)) {
+        if (!gpsName.match(n).hasMatch()) continue;
+        const QString real = QFileInfo(byId.absoluteFilePath(n)).canonicalFilePath();
+        if (real.isEmpty() || seen.contains(real)) continue;
+        seen << real;
+        QString label = n;
+        label.remove(QRegularExpression("^usb-")).remove(QRegularExpression("-if\\d+$")).replace('_', ' ');
+        m_deviceCombo->addItem("USB GPS: " + label.left(40) + "  [" + QFileInfo(real).fileName() + "]",
+                               "usb:" + byId.absoluteFilePath(n));
+    }
+    // A GPS the system already recognised (/dev/et-gps), e.g. a radio's own GPS.
+    const QString sysGps = QFileInfo("/dev/et-gps").canonicalFilePath();
+    if (!sysGps.isEmpty() && !sysGps.contains("rfcomm") && !seen.contains(sysGps)) {
+        seen << sysGps;
+        m_deviceCombo->addItem("USB GPS: recognised by the system  [" + QFileInfo(sysGps).fileName() + "]",
+                               "usb:" + sysGps);
+    }
+
     QProcess proc;
     proc.start("bluetoothctl", {"devices", "Paired"});
     proc.waitForFinished(10000);
@@ -143,11 +169,11 @@ void MainWindow::refreshDevices()
         if (parts.size() >= 3 && parts[0] == "Device") {
             QString mac  = parts[1];
             QString name = parts.mid(2).join(' ');
-            m_deviceCombo->addItem(name + "  [" + mac + "]", mac);
+            m_deviceCombo->addItem("Bluetooth: " + name + "  [" + mac + "]", mac);
         }
     }
     if (m_deviceCombo->count() == 0)
-        m_deviceCombo->addItem("No paired devices found");
+        m_deviceCombo->addItem("No GPS found (USB or paired Bluetooth)");
 }
 
 void MainWindow::updateClock()
