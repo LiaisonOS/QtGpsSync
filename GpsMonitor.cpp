@@ -1,5 +1,6 @@
 #include "GpsMonitor.h"
 #include "NmeaParser.h"
+#include "GpsSyncer.h"
 #include <cmath>
 #include <QDateTime>
 #include <QJsonObject>
@@ -27,30 +28,29 @@ int GpsMonitor::sdpFindChannel()
     QProcess proc;
     proc.start("sdptool", {"browse", m_mac});
     if (!proc.waitForFinished(15000)) return -1;
+    QString name;
+    const int ch = GpsSyncer::sdpChannel(QString::fromUtf8(proc.readAllStandardOutput()), &name);
+    if (ch > 0)
+        emit status(QString("SDP: found '%1' on channel %2").arg(name).arg(ch));
+    return ch;
+}
 
-    QString output = proc.readAllStandardOutput();
-    QStringList serviceNames = {"LiaisonGPS", "Serial Port"};
-    QMap<QString, int> found;
-    QString inService;
-
-    for (const QString &line : output.split('\n')) {
-        for (const QString &name : serviceNames) {
-            if (line.contains(name)) inService = name;
-        }
-        if (!inService.isEmpty() && line.contains("Channel:")) {
-            int ch = line.trimmed().split(' ').last().toInt();
-            if (!found.contains(inService)) found[inService] = ch;
-            inService.clear();
-        }
+bool GpsMonitor::waitStop(int ms)
+{
+    for (int waited = 0; waited < ms; waited += 100) {
+        if (m_stop) return true;
+        QThread::msleep(100);
     }
+    return m_stop;
+}
 
-    for (const QString &name : serviceNames) {
-        if (found.contains(name)) {
-            emit status(QString("SDP: found '%1' on channel %2").arg(name).arg(found[name]));
-            return found[name];
-        }
-    }
-    return -1;
+void GpsMonitor::rememberLink()
+{
+    if (m_prevKnown) return;
+    m_prevKnown = true;
+    const QFileInfo fi(ET_GPS_LINK);
+    m_prevLink = fi.isSymLink() ? fi.symLinkTarget() : QString();
+    if (m_prevLink.contains("rfcomm")) m_prevLink.clear();     // an old link of ours: nothing to give back
 }
 
 bool GpsMonitor::bindRfcomm(int channel)
@@ -70,26 +70,39 @@ void GpsMonitor::releaseRfcomm()
 
 void GpsMonitor::createSymlink()
 {
+    rememberLink();
     QProcess::execute("sudo", {"ln", "-sf", RFCOMM_DEV, ET_GPS_LINK});
 }
 
 void GpsMonitor::removeSymlink()
 {
-    QProcess::execute("sudo", {"rm", "-f", ET_GPS_LINK});
+    // A GPS the system had set up before (a radio's own GPS, a USB dongle)
+    // gets its link BACK; only a link that did not exist before is removed.
+    if (!m_prevLink.isEmpty() && QFile::exists(m_prevLink)) {
+        QProcess::execute("sudo", {"ln", "-sf", m_prevLink, ET_GPS_LINK});
+        emit status("/dev/et-gps given back to " + m_prevLink);
+    } else {
+        QProcess::execute("sudo", {"rm", "-f", ET_GPS_LINK});
+    }
+    m_prevKnown = false; m_prevLink.clear();
 }
 
 // The GPS service (gpsd) is started and stopped HERE, by the operator's own
 // Start/Stop - no script, no automatic start when something is plugged in.
-void GpsMonitor::startGpsd()
+bool GpsMonitor::startGpsd()
 {
-    if (isUsb()) {
-        // The USB device is already there: start the service on it now.
-        QProcess::startDetached(SYSTEMCTL, {"restart", "gpsd"});
-        return;
+    // Bluetooth: 5 s for the link first, as before - but waited HERE, so that
+    // Stop cancels it. (It used to be a separate "wait 5 s then restart"
+    // command nothing could cancel: the service came back after Stop.)
+    if (!isUsb() && waitStop(5000)) return false;
+    // Started and CHECKED: "GPS mode active" is never said over a service
+    // that did not start.
+    const int rc = QProcess::execute(SYSTEMCTL, {"restart", "gpsd"});
+    if (rc != 0) {
+        emit status(QString("ERROR: the GPS service (gpsd) did not start (systemctl answered %1)").arg(rc));
+        return false;
     }
-    // Bluetooth: same timing as before (5 s for the link, then the service),
-    // without blocking this thread.
-    QProcess::startDetached("/bin/sh", {"-c", "sleep 5; exec " SYSTEMCTL " restart gpsd"});
+    return true;
 }
 
 void GpsMonitor::stopGpsd()
@@ -115,8 +128,10 @@ void GpsMonitor::start()
     emit status("Looking up SDP channel...");
     int channel = sdpFindChannel();
     m_channel = channel;
-    if (channel < 0 || m_stop) {
+    if (m_stop) { emit failed("Stopped."); emit finished(); return; }
+    if (channel < 0) {
         emit status("ERROR: Could not find GPS service via SDP");
+        emit failed("the phone's GPS service was not found");
         emit finished();
         return;
     }
@@ -124,8 +139,11 @@ void GpsMonitor::start()
     // Bind rfcomm
     emit status(QString("Binding rfcomm1 to %1 channel %2...").arg(m_mac).arg(channel));
     releaseRfcomm();
-    if (!bindRfcomm(channel) || m_stop) {
+    const bool bound = bindRfcomm(channel);
+    if (m_stop) { releaseRfcomm(); emit failed("Stopped."); emit finished(); return; }
+    if (!bound) {
         emit status("ERROR: rfcomm bind failed");
+        emit failed("the Bluetooth serial port could not be bound");
         emit finished();
         return;
     }
@@ -134,13 +152,26 @@ void GpsMonitor::start()
     emit status("Creating /dev/et-gps symlink...");
     createSymlink();
     emit status("Starting gpsd...");
-    startGpsd();
+    const bool gpsdUp = startGpsd();
+    if (m_stop) { cleanup(); return; }
+    if (!gpsdUp) {
+        // (cleanup() ends with disconnected() + finished(): the window is free again)
+        cleanup();
+        return;
+    }
 
     // Wait for rfcomm to become active (up to 30s)
     emit status("Waiting for GPS connection...");
+    bool up = false;
     for (int i = 0; i < 30 && !m_stop; i++) {
-        if (rfcommConnected()) break;
+        if (rfcommConnected()) { up = true; break; }
         QThread::sleep(1);
+    }
+    // NOT connected after 30 s is said as it is - never "active - connected".
+    // GPS Mode keeps trying until the phone answers or Stop is pressed.
+    while (!up && !m_stop) {
+        emit status("Not connected yet — retrying (is the LiaisonGPS app running on the phone?)");
+        up = reconnect();
     }
 
     if (m_stop) {
@@ -153,8 +184,10 @@ void GpsMonitor::start()
     // Time: chrony reads the GPS time gpsd publishes (refclock SHM 0, refid
     // NMEA). Restart it now so time discipline is active for this GPS session
     // whatever state chrony was left in.
-    QProcess::execute("sudo", {"/bin/systemctl", "restart", "chrony"});
-    emit status("Time: chrony restarted — following GPS time");
+    if (QProcess::execute("sudo", {"/bin/systemctl", "restart", "chrony"}) == 0)
+        emit status("Time: chrony restarted — following GPS time");
+    else
+        emit status("WARNING: the time service (chrony) did NOT restart — the clock may not follow the GPS");
     notify("gps:start");
     notify("gps:running");
     emit connected();
@@ -198,17 +231,23 @@ void GpsMonitor::checkFix()
     gp.start("gpspipe", {"-w", "-n", "10"});
     bool hasFix = false;
     bool havePos = false;
+    bool anyReport = false;
     double fixLat = 0.0, fixLon = 0.0;
-    if (gp.waitForFinished(9000)) {
+    // A slow source does not deliver ten reports in 9 s: what DID arrive is
+    // still read (it used to be thrown away, and a working GPS read "no fix").
+    if (!gp.waitForFinished(9000)) { gp.kill(); gp.waitForFinished(1000); }
+    {
         QString out = gp.readAllStandardOutput();
         for (const QString &line : out.split('\n')) {
-            if (line.contains("\"class\":\"TPV\"") && line.contains("\"time\"")) {
-                hasFix = true;
-                // Keep the LAST 2D/3D position in this batch (freshest).
+            if (line.contains("\"class\":\"TPV\"")) {
+                anyReport = true;
+                // A fix is a POSITION (2D or 3D). A receiver that only knows the
+                // time - indoors - has no fix, whatever it reports.
                 const QJsonObject tpv = QJsonDocument::fromJson(line.toUtf8()).object();
                 if (tpv.value("mode").toInt() >= 2
                     && tpv.contains("lat") && tpv.contains("lon")) {
-                    fixLat = tpv.value("lat").toDouble();
+                    hasFix = true;
+                    fixLat = tpv.value("lat").toDouble();   // the LAST one of the batch (freshest)
                     fixLon = tpv.value("lon").toDouble();
                     havePos = true;
                 }
@@ -222,7 +261,8 @@ void GpsMonitor::checkFix()
         reportTimeLock();
     } else {
         notify("gps:warn");
-        emit status("GPS: no fix — signal lost");
+        emit status(anyReport ? "GPS: no position fix (the receiver is heard, but has no position — outdoors?)"
+                              : "GPS: no data from the GPS service");
     }
 }
 
@@ -234,6 +274,7 @@ void GpsMonitor::startUsb()
     const QString dev = usbDev();
     if (!QFile::exists(dev)) {
         emit status("ERROR: the USB GPS is not plugged in (" + dev + ")");
+        emit failed("the USB GPS is not plugged in");
         emit finished();
         return;
     }
@@ -245,21 +286,30 @@ void GpsMonitor::startUsb()
     m_madeLink = false;
     if (QFileInfo(ET_GPS_LINK).canonicalFilePath() != real) {
         emit status("Creating /dev/et-gps symlink...");
+        rememberLink();                    // another GPS may hold it: it gets it back at the end
         QProcess::execute("sudo", {"ln", "-sf", real, ET_GPS_LINK});
         m_madeLink = true;
     }
     if (QFileInfo(ET_GPS_LINK).canonicalFilePath() != real) {
         emit status("ERROR: could not point /dev/et-gps at the USB GPS");
+        emit failed("/dev/et-gps could not be pointed at the USB GPS");
         emit finished();
         return;
     }
     emit status("Starting gpsd...");
-    startGpsd();
+    if (!startGpsd()) {
+        if (m_madeLink) removeSymlink();
+        emit failed("the GPS service (gpsd) did not start");
+        emit finished();
+        return;
+    }
 
     m_running = true;
     emit status("GPS mode active — USB GPS " + real);
-    QProcess::execute("sudo", {"/bin/systemctl", "restart", "chrony"});
-    emit status("Time: chrony restarted — following GPS time");
+    if (QProcess::execute("sudo", {"/bin/systemctl", "restart", "chrony"}) == 0)
+        emit status("Time: chrony restarted — following GPS time");
+    else
+        emit status("WARNING: the time service (chrony) did NOT restart — the clock may not follow the GPS");
     notify("gps:start");
     notify("gps:running");
     emit connected();
@@ -357,6 +407,7 @@ void GpsMonitor::reportTimeLock()
     }
     const bool onGps = ref.contains("NMEA") || ref.contains("4E4D4541");
     if (onGps) {
+        m_unsyncSinceMs = 0;
         emit status(QString("Time: locked to GPS  (%1)").arg(offset));
         return;
     }
@@ -365,17 +416,34 @@ void GpsMonitor::reportTimeLock()
     // State of the NMEA line in `chronyc sources`: * selected, + combined,
     // - not combined, ? unusable/collecting, x falseticker, ~ too variable.
     QChar gpsState = '?';
+    bool gpsListed = false;
     for (const QString &line : run({"-n", "sources"}).split('\n'))
-        if (line.contains("NMEA") && line.size() > 1) { gpsState = line.at(1); break; }
+        if (line.contains("NMEA") && line.size() > 1) { gpsState = line.at(1); gpsListed = true; break; }
 
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (leap.contains("Not synchronised") || ref.startsWith("00000000")) {
-        emit status("Time: waiting — chrony is still collecting GPS samples (about 1 min after start)");
-    } else if (gpsState == '+' || gpsState == '-') {
+        // "Still collecting" is true for a minute or two - not for hours.
+        if (m_unsyncSinceMs == 0) m_unsyncSinceMs = now;
+        const qint64 mins = (now - m_unsyncSinceMs) / 60000;
+        if (mins >= 3)
+            emit status(QString("Time: FAULT — the clock has had NO time source for %1 minutes; "
+                                "GPS time is not reaching the time service").arg(mins));
+        else
+            emit status("Time: waiting — chrony is still collecting GPS samples (about 1 min after start)");
+        return;
+    }
+    m_unsyncSinceMs = 0;
+    if (gpsState == '+' || gpsState == '-') {
         emit status(QString("Time: OK — synced to internet time, GPS agrees and stands by  (%1)").arg(offset));
     } else if (gpsState == 'x' || gpsState == '~') {
         emit status(QString("Time: OK on internet time — GPS time rejected as inconsistent (%1)").arg(offset));
+    } else if (!gpsListed) {
+        emit status(QString("Time: on internet time — but the time service has NO GPS source: "
+                            "GPS time is not reaching it, and will not take over offline  (%1)").arg(offset));
     } else {
-        emit status(QString("Time: OK — synced to internet time; GPS takes over when offline  (%1)").arg(offset));
+        // listed but unusable ('?'): the GPS gives no usable time yet
+        emit status(QString("Time: on internet time — GPS time is NOT usable yet by the time service; "
+                            "it cannot take over offline until it is  (%1)").arg(offset));
     }
 }
 
@@ -390,7 +458,7 @@ bool GpsMonitor::reconnect()
         releaseRfcomm();
         if (bindRfcomm(m_channel)) {
             createSymlink();
-            startGpsd();
+            if (!startGpsd()) return false;            // said by startGpsd(); the caller tries again
             for (int i = 0; i < 15 && !m_stop; ++i) {
                 QThread::sleep(1);
                 if (rfcommConnected()) return true;

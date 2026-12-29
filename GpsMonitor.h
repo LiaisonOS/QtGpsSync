@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QProcess>
+#include <atomic>
 
 class GpsMonitor : public QObject
 {
@@ -19,18 +20,26 @@ signals:
     void connected();
     void disconnected();
     void finished();
+    void failed(const QString &why);     // GPS Mode could not START (nothing is left running)
 
 private:
     QString  m_mac;
-    bool     m_stop     = false;
+    std::atomic<bool> m_stop{false};    // written by the window's thread, read here
     bool     m_running  = false;
+    // /dev/et-gps as it was BEFORE GPS Mode took it (a radio's own GPS, set up
+    // by the system): put back when GPS Mode ends.
+    bool     m_prevKnown = false;
+    QString  m_prevLink;
+    void     rememberLink();
+    qint64   m_unsyncSinceMs = 0;        // since when the time service has no time at all
+    bool     waitStop(int ms);           // waits, answers true as soon as Stop is pressed
 
     int     sdpFindChannel();
     bool    bindRfcomm(int channel);
     void    releaseRfcomm();
     void    createSymlink();
     void    removeSymlink();
-    void    startGpsd();
+    bool    startGpsd();                  // true when the GPS service is running
     void    stopGpsd();
     bool    rfcommConnected();
     void    cleanup();

@@ -7,6 +7,7 @@
 #include <QHBoxLayout>
 #include <QDateTime>
 #include <QProcess>
+#include <QTimer>
 #include <QFont>
 #include <QScrollBar>
 #include <QFile>
@@ -33,10 +34,15 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    // The workers are asked to stop and then WAITED for, however long their
+    // clean-up takes (stopping the GPS service, giving the GPS link back,
+    // freeing the Bluetooth port). Waiting 2 s only and going on destroyed a
+    // worker that was still running - the program was aborted and the clean-up
+    // never ran.
     if (m_syncer)     m_syncer->abort();
     if (m_gpsMonitor) m_gpsMonitor->stop();
-    if (m_thread)     { m_thread->quit();    m_thread->wait(2000); }
-    if (m_gpsThread)  { m_gpsThread->quit(); m_gpsThread->wait(2000); }
+    if (m_thread)     { m_thread->quit();    m_thread->wait(); }
+    if (m_gpsThread)  { m_gpsThread->quit(); m_gpsThread->wait(); }
 
     // Notify Dashboard that QtGpsSync is closing — grid label returns to normal
     int fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -160,20 +166,40 @@ void MainWindow::refreshDevices()
                                "usb:" + sysGps);
     }
 
-    QProcess proc;
-    proc.start("bluetoothctl", {"devices", "Paired"});
-    proc.waitForFinished(10000);
-    QString out = proc.readAllStandardOutput();
-    for (const QString &line : out.split('\n')) {
-        QStringList parts = line.trimmed().split(' ', Qt::SkipEmptyParts);
-        if (parts.size() >= 3 && parts[0] == "Device") {
-            QString mac  = parts[1];
-            QString name = parts.mid(2).join(' ');
-            m_deviceCombo->addItem("Bluetooth: " + name + "  [" + mac + "]", mac);
+    // The paired Bluetooth devices are asked for BESIDE the window: on a
+    // computer with no Bluetooth the question takes 10 s to fail, and the
+    // window used to be frozen all that time. The USB entries are already in.
+    if (m_btLookup) { m_btLookup->disconnect(this); m_btLookup->kill(); m_btLookup->deleteLater(); }
+    QProcess *proc = new QProcess(this);
+    m_btLookup = proc;
+    QTimer *limit = new QTimer(proc);
+    limit->setSingleShot(true);
+    auto done = [this, proc](bool answered) {
+        if (m_btLookup != proc) return;
+        m_btLookup = nullptr;
+        const QString out = answered ? QString::fromUtf8(proc->readAllStandardOutput()) : QString();
+        proc->deleteLater();
+        int added = 0;
+        for (const QString &line : out.split('\n')) {
+            QStringList parts = line.trimmed().split(' ', Qt::SkipEmptyParts);
+            if (parts.size() >= 3 && parts[0] == "Device") {
+                QString mac  = parts[1];
+                QString name = parts.mid(2).join(' ');
+                m_deviceCombo->addItem("Bluetooth: " + name + "  [" + mac + "]", mac);
+                ++added;
+            }
         }
-    }
-    if (m_deviceCombo->count() == 0)
-        m_deviceCombo->addItem("No GPS found (USB or paired Bluetooth)");
+        if (!answered) log("▸ Bluetooth did not answer — no Bluetooth GPS is listed", "#fbbf24");
+        if (m_deviceCombo->count() == 0)
+            m_deviceCombo->addItem("No GPS found (USB or paired Bluetooth)");
+    };
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [done](int, QProcess::ExitStatus) { done(true); });
+    connect(proc, &QProcess::errorOccurred, this, [done](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) done(false); });
+    connect(limit, &QTimer::timeout, this, [proc, done]() { proc->kill(); done(false); });
+    limit->start(10000);
+    proc->start("bluetoothctl", {"devices", "Paired"});
 }
 
 void MainWindow::updateClock()
@@ -256,10 +282,17 @@ void MainWindow::onStartSync()
 
 void MainWindow::onAbort()
 {
-    if (m_syncer) m_syncer->abort();
-    log("▸ Aborted by user", "#fbbf24");
-    m_statusLabel->setText("Aborted");
-    setRunning(false);
+    // Abort stops WHATEVER is running: a sync, or GPS Mode that is still
+    // starting (Abort is the button shown then, and it used to leave it going).
+    if (m_syncer)     m_syncer->abort();
+    if (m_gpsMonitor) m_gpsMonitor->stop();
+    log("▸ Aborting — waiting for it to stop...", "#fbbf24");
+    m_statusLabel->setText("Aborting...");
+    // The buttons come back when the worker has REALLY ended (it can take up
+    // to 15 s in a Bluetooth lookup). Giving them back at once let a second
+    // sync start over the first.
+    m_abortBtn->setEnabled(false);
+    if (!m_syncer && !m_gpsMonitor) { setRunning(false); m_statusLabel->setText("Aborted"); }
 }
 
 void MainWindow::onSyncStatus(const QString &msg)
@@ -268,12 +301,12 @@ void MainWindow::onSyncStatus(const QString &msg)
     m_statusLabel->setText(msg.left(70));
 }
 
-void MainWindow::onVerifyResult(long delta)
+void MainWindow::onVerifyResult(long deltaMs)
 {
-    if (delta == 0)
-        log("✓ Verification OK — 0s delta", "#4ade80");
+    if (deltaMs <= 500 && deltaMs >= -500)
+        log(QString("✓ Verification OK — clock within %1 ms of GPS").arg(qAbs(deltaMs)), "#4ade80");
     else
-        log(QString("⚠ Correction applied: %1%2s").arg(delta > 0 ? "+" : "").arg(delta), "#fbbf24");
+        log(QString("⚠ Correction applied: the clock was still %1%2 ms off").arg(deltaMs > 0 ? "+" : "").arg(deltaMs), "#fbbf24");
 }
 
 QString MainWindow::realUserHome()
@@ -306,11 +339,23 @@ void MainWindow::notifyDashboard(const RmcFix &fix, const QString &grid)
     log(QString("▸ Grid sent to Dashboard: %1").arg(grid));
 }
 
-void MainWindow::onSyncFinished(bool success, const RmcFix &fix, long)
+void MainWindow::onSyncFinished(bool success, const RmcFix &fix, long code)
 {
+    // Only the sync that is running now is answered (an old one ending late
+    // must not report over a new one).
+    if (m_syncer && sender() != m_syncer) return;
     setRunning(false);
     m_thread = nullptr;
     m_syncer = nullptr;
+
+    if (code == -1 && !success) {
+        // Stopped by the operator: said as that - not as a timeout, and no
+        // position is sent anywhere.
+        m_statusLabel->setText("Aborted");
+        m_clockLabel->setStyleSheet("color: #fbbf24;");
+        log("▸ Aborted — the clock was not changed, nothing was sent", "#fbbf24");
+        return;
+    }
 
     // Grid save runs independently of clock-set. The GPS Sync flow has two
     // distinct results — we did/didn't set the clock, AND we did/didn't
@@ -323,7 +368,11 @@ void MainWindow::onSyncFinished(bool success, const RmcFix &fix, long)
         m_fixLabel->setText(QString("Lat: %1  Lon: %2  Grid: %3")
             .arg(fix.lat, 0, 'f', 5).arg(fix.lon, 0, 'f', 5).arg(grid));
         notifyDashboard(fix, grid);
-        if (success) {
+        if (success && code == 1) {
+            m_statusLabel->setText("Clock set — NOT verified");
+            m_clockLabel->setStyleSheet("color: #fbbf24;");
+            log(QString("⚠ Clock set but not verified (no further GPS second was read) — Grid: %1").arg(grid), "#fbbf24");
+        } else if (success) {
             m_statusLabel->setText("Sync complete");
             m_clockLabel->setStyleSheet("color: #4ade80;");
             log(QString("✓ Sync complete — Grid: %1").arg(grid), "#4ade80");
@@ -361,6 +410,7 @@ void MainWindow::onStartGpsMode()
     connect(m_gpsMonitor,  &GpsMonitor::status,    this,         &MainWindow::onGpsStatus);
     connect(m_gpsMonitor,  &GpsMonitor::connected, this,         &MainWindow::onGpsConnected);
     connect(m_gpsMonitor,  &GpsMonitor::disconnected, this,      &MainWindow::onGpsDisconnected);
+    connect(m_gpsMonitor,  &GpsMonitor::failed,    this,         &MainWindow::onGpsFailed);
     connect(m_gpsMonitor,  &GpsMonitor::finished,  m_gpsThread,  &QThread::quit);
     connect(m_gpsThread,   &QThread::finished,     m_gpsMonitor, &QObject::deleteLater);
     connect(m_gpsThread,   &QThread::finished,     m_gpsThread,  &QObject::deleteLater);
@@ -393,9 +443,23 @@ void MainWindow::onGpsConnected()
 
 void MainWindow::onGpsDisconnected()
 {
+    setRunning(false);
     setGpsMode(false);
     m_gpsThread  = nullptr;
     m_gpsMonitor = nullptr;
     log("✓ GPS mode stopped", "#9dbfad");
     m_statusLabel->setText("GPS mode stopped");
+}
+
+void MainWindow::onGpsFailed(const QString &why)
+{
+    // GPS Mode could not start: the window is given back (it used to stay
+    // locked with only Abort working), and nothing is left pointing at a
+    // worker that is gone.
+    setRunning(false);
+    setGpsMode(false);
+    m_gpsThread  = nullptr;
+    m_gpsMonitor = nullptr;
+    log("✗ GPS mode did not start — " + why, "#f87171");
+    m_statusLabel->setText("GPS mode did not start");
 }

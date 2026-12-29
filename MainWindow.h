@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QPointer>
+#include <QProcess>
 #include <QMainWindow>
 #include <QLabel>
 #include <QTextEdit>
@@ -30,6 +32,7 @@ private slots:
     void onGpsStatus(const QString &msg);
     void onGpsConnected();
     void onGpsDisconnected();
+    void onGpsFailed(const QString &why);
     void updateClock();
     void refreshDevices();
 
@@ -54,10 +57,13 @@ private:
     QTimer      *m_clockTimer;
 
     // Sync worker
-    QThread     *m_thread    = nullptr;
-    GpsSyncer   *m_syncer    = nullptr;
+    // (QPointer: a worker that has ended and was deleted reads as null,
+    // never as a stale address)
+    QPointer<QThread>    m_thread;
+    QPointer<GpsSyncer>  m_syncer;
 
     // GPS mode worker
-    QThread     *m_gpsThread   = nullptr;
-    GpsMonitor  *m_gpsMonitor  = nullptr;
+    QPointer<QThread>    m_gpsThread;
+    QPointer<GpsMonitor> m_gpsMonitor;
+    QProcess    *m_btLookup = nullptr;     // the paired-device list is read beside the window
 };
